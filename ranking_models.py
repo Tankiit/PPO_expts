@@ -294,6 +294,53 @@ class RankingLosses:
         return loss.mean()
 
     @staticmethod
+    def bradley_terry_loss(scores, labels, eps=1e-10):
+        """Bradley-Terry model for pairwise comparisons"""
+        batch_size = scores.size(0)
+        device = scores.device
+
+        # Create all pairwise combinations
+        scores_i = scores.unsqueeze(1).expand(batch_size, batch_size)
+        scores_j = scores.unsqueeze(0).expand(batch_size, batch_size)
+        labels_i = labels.unsqueeze(1).expand(batch_size, batch_size)
+        labels_j = labels.unsqueeze(0).expand(batch_size, batch_size)
+
+        # Bradley-Terry probability
+        P_ij = torch.exp(scores_i) / (torch.exp(scores_i) + torch.exp(scores_j) + eps)
+
+        # Only consider pairs where labels differ
+        mask = (labels_i > labels_j).float()
+
+        # Bradley-Terry likelihood
+        log_likelihood = mask * torch.log(P_ij + eps) + (1 - mask) * torch.log(1 - P_ij + eps)
+
+        # Negative log-likelihood
+        loss = -log_likelihood.sum() / (mask.sum() + eps)
+        return loss
+
+    @staticmethod
+    def plackett_luce_loss(scores, labels, eps=1e-10):
+        """Plackett-Luce model for listwise ranking"""
+        batch_size = scores.size(0)
+        device = scores.device
+
+        # Sort by true scores to get ground truth permutation
+        sorted_labels, perm_indices = labels.sort(descending=True)
+        sorted_scores = scores.gather(0, perm_indices)
+
+        # Plackett-Luce likelihood
+        log_likelihood = 0.0
+        for i in range(batch_size):
+            # Probability of i-th item being chosen from remaining items
+            remaining_scores = sorted_scores[i:]
+            exp_scores = torch.exp(remaining_scores)
+            prob_i = exp_scores[0] / (exp_scores.sum() + eps)
+            log_likelihood += torch.log(prob_i + eps)
+
+        # Negative log-likelihood
+        return -log_likelihood
+
+    @staticmethod
     def lambdarank_loss(scores, labels, ndcg_gains=None):
         """LambdaRank loss - RankNet weighted by NDCG changes"""
         if ndcg_gains is None:
@@ -431,6 +478,218 @@ class ListwiseRankingModel(RankingRewardModel):
 
 
 # Simple mock model for testing without GPU
+class MonoBERTModel(RankingRewardModel):
+    """
+    MonoBERT-style neural ranking model
+    Learns to score query-document pairs using cross-attention
+    """
+
+    def __init__(self, base_model: str = "bert-base-uncased", max_length: int = 512, **kwargs):
+        super().__init__(base_model=base_model, output_mode="regression", **kwargs)
+        self.max_length = max_length
+
+        # Add a cross-attention layer for query-document interaction
+        hidden_size = self.encoder.config.hidden_size
+        self.cross_attention = nn.MultiheadAttention(
+            embed_dim=hidden_size,
+            num_heads=8,
+            dropout=0.1,
+            batch_first=True
+        )
+
+        # Enhanced scoring head
+        self.cross_attention_proj = nn.Linear(hidden_size, hidden_size)
+        self.final_scorer = nn.Sequential(
+            nn.Linear(hidden_size * 2, hidden_size),  # Concat CLS + pooled cross-attn
+            nn.ReLU(),
+            nn.Dropout(0.1),
+            nn.Linear(hidden_size, 1),
+            nn.Sigmoid()
+        )
+
+    def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor,
+                token_type_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+
+        # Get BERT representations
+        outputs = self.encoder(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            token_type_ids=token_type_ids
+        )
+
+        # CLS token representation
+        cls_embedding = outputs.last_hidden_state[:, 0, :]  # [batch, hidden]
+
+        # Apply cross-attention (self-attention on the sequence)
+        sequence_output = outputs.last_hidden_state
+        cross_attn_output, _ = self.cross_attention(
+            sequence_output, sequence_output, sequence_output,
+            key_padding_mask=~attention_mask.bool()
+        )
+
+        # Pool cross-attention output (mean pooling)
+        mask_expanded = attention_mask.unsqueeze(-1).expand_as(cross_attn_output)
+        cross_attn_pooled = (cross_attn_output * mask_expanded).sum(1) / mask_expanded.sum(1)
+
+        # Project cross-attention output
+        cross_attn_pooled = self.cross_attention_proj(cross_attn_pooled)
+
+        # Concatenate CLS and cross-attention representations
+        combined_repr = torch.cat([cls_embedding, cross_attn_pooled], dim=-1)
+
+        # Final scoring
+        scores = self.final_scorer(combined_repr)
+        return scores.squeeze(-1)
+
+
+class RankT5Model(RankingRewardModel):
+    """
+    RankT5-style neural ranking model using encoder-decoder architecture
+    Uses sequence-to-generation for ranking
+    """
+
+    def __init__(self, base_model: str = "t5-base", max_length: int = 512, **kwargs):
+        # Initialize with T5 model
+        super().__init__(base_model=base_model, output_mode="generation", **kwargs)
+        self.max_length = max_length
+
+        # T5 uses encoder-decoder, so we override some initialization
+        if 't5' not in base_model.lower():
+            print(f"Warning: RankT5 works best with T5 models, got {base_model}")
+
+    def generate_ranking_text(self, query: str, documents: List[str], max_length: int = 100) -> str:
+        """
+        Generate ranking output in text format
+        Returns formatted ranking text that can be parsed
+        """
+        # Format input as T5 prompt
+        documents_text = " [SEP] ".join(documents[:10])  # Limit to 10 docs
+        input_text = f"Rank documents by relevance: {query} [SEP] {documents_text}"
+
+        # Tokenize
+        inputs = self.tokenizer(
+            input_text,
+            max_length=self.max_length,
+            truncation=True,
+            padding=True,
+            return_tensors="pt"
+        )
+
+        device = next(self.parameters()).device
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+
+        # Generate output
+        with torch.no_grad():
+            outputs = self.encoder.generate(
+                **inputs,
+                max_length=max_length,
+                num_beams=1,
+                temperature=1.0,
+                do_sample=False,
+                pad_token_id=self.tokenizer.pad_token_id
+            )
+
+        ranking_text = self.tokenizer.decode(outputs[0], skip_special_tokens=True)
+        return ranking_text
+
+    def parse_ranking_output(self, ranking_text: str, num_documents: int) -> List[float]:
+        """
+        Parse generated ranking text into scores
+        Returns normalized scores [0,1]
+        """
+        # Simple parsing: look for numbers or ranking indicators
+        import re
+
+        # Try to extract numerical scores
+        scores = []
+        score_pattern = r'(\d+\.?\d*)'
+        matches = re.findall(score_pattern, ranking_text)
+
+        if matches and len(matches) >= num_documents:
+            for i in range(num_documents):
+                try:
+                    score = float(matches[i])
+                    # Normalize to [0,1] (assuming scores are in 0-100 range)
+                    normalized_score = min(max(score / 100.0, 0.0), 1.0)
+                    scores.append(normalized_score)
+                except (IndexError, ValueError):
+                    scores.append(0.5)  # Default score
+        else:
+            # Fallback: assign descending scores based on document order
+            scores = [1.0 - (i * 0.1) for i in range(num_documents)]
+            scores = [max(score, 0.1) for score in scores]
+
+        # Ensure we have exactly num_documents scores
+        while len(scores) < num_documents:
+            scores.append(0.1)
+        scores = scores[:num_documents]
+
+        return scores
+
+    def rank_explanations(self, query: str, explanations: List[str], return_scores: bool = True) -> List[float]:
+        """Rank explanations using T5 generation approach"""
+        if return_scores:
+            # Generate ranking text and parse into scores
+            ranking_text = self.generate_ranking_text(query, explanations)
+            scores = self.parse_ranking_output(ranking_text, len(explanations))
+            return scores
+        else:
+            # Return ranks
+            scores = self.rank_explanations(query, explanations, return_scores=True)
+            ranks = np.argsort(-scores) + 1
+            return ranks.tolist()
+
+
+class NeuralRankingEnsemble:
+    """
+    Ensemble of neural ranking models for robust performance
+    """
+
+    def __init__(self, models: List[RankingRewardModel], weights: Optional[List[float]] = None):
+        """
+        Initialize ensemble with list of models and optional weights
+        """
+        self.models = models
+        if weights is None:
+            # Equal weights by default
+            self.weights = [1.0 / len(models)] * len(models)
+        else:
+            # Normalize weights
+            total_weight = sum(weights)
+            self.weights = [w / total_weight for w in weights]
+
+        assert len(self.models) == len(self.weights), "Models and weights must have same length"
+
+    def rank_explanations(self, query: str, explanations: List[str], return_scores: bool = True) -> List[float]:
+        """
+        Get ensemble ranking predictions
+        """
+        all_scores = []
+
+        for model in self.models:
+            try:
+                scores = model.rank_explanations(query, explanations, return_scores=True)
+                all_scores.append(scores)
+            except Exception as e:
+                print(f"Warning: Model {type(model).__name__} failed: {e}")
+                # Fallback: random scores
+                all_scores.append([0.5] * len(explanations))
+
+        # Weighted average of scores
+        ensemble_scores = []
+        for i in range(len(explanations)):
+            weighted_score = sum(
+                score[i] * weight for score, weight in zip(all_scores, self.weights)
+            )
+            ensemble_scores.append(weighted_score)
+
+        if return_scores:
+            return ensemble_scores
+        else:
+            ranks = np.argsort(-ensemble_scores) + 1
+            return ranks.tolist()
+
+
 class SimpleMockRankingModel:
     """Mock ranking model for testing evaluation pipeline"""
 
@@ -440,6 +699,38 @@ class SimpleMockRankingModel:
     def rank_explanations(self, query: str, explanations: List[str]) -> List[float]:
         """Rank by length (longer = better)"""
         scores = [len(exp.split()) / 50.0 for exp in explanations]
+        return scores
+
+
+class RandomRankingBaseline:
+    """Random ranking baseline for comparison"""
+
+    def __init__(self, seed: int = 42):
+        self.seed = seed
+        np.random.seed(seed)
+
+    def rank_explanations(self, query: str, explanations: List[str]) -> List[float]:
+        """Return random scores"""
+        scores = np.random.random(len(explanations)).tolist()
+        return scores
+
+
+class LengthBasedRanker:
+    """Simple baseline that ranks by text length"""
+
+    def __init__(self, mode: str = "longer"):  # "longer" or "shorter"
+        self.mode = mode
+
+    def rank_explanations(self, query: str, explanations: List[str]) -> List[float]:
+        """Rank by length"""
+        lengths = [len(exp.split()) for exp in explanations]
+        max_len = max(lengths) if lengths else 1
+
+        if self.mode == "longer":
+            scores = [length / max_len for length in lengths]
+        else:  # shorter is better
+            scores = [1.0 - (length / max_len) for length in lengths]
+
         return scores
 
 

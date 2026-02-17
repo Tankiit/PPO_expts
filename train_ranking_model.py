@@ -638,6 +638,14 @@ def train_ranking_reward_model(args):
                 # ApproxNDCG loss - directly optimizes NDCG
                 from ranking_models import RankingLosses
                 loss = RankingLosses.approxndcg_loss(pred_scores.unsqueeze(0), scores.unsqueeze(0))
+            elif args.loss_function == 'bradley_terry':
+                # Bradley-Terry loss - pairwise probability model
+                from ranking_models import RankingLosses
+                loss = RankingLosses.bradley_terry_loss(pred_scores, scores)
+            elif args.loss_function == 'plackett_luce':
+                # Plackett-Luce loss - listwise probability model
+                from ranking_models import RankingLosses
+                loss = RankingLosses.plackett_luce_loss(pred_scores, scores)
             else:
                 raise ValueError(f"Unknown loss function: {args.loss_function}")
 
@@ -915,10 +923,11 @@ if __name__ == "__main__":
     parser.add_argument('--use_quantization', action='store_true',
                            help='Use 4-bit/8-bit quantization for large models (requires bitsandbytes)')
     parser.add_argument('--loss_function', type=str, default='mse',
-                           choices=['mse', 'listnet', 'ranknet', 'listmle', 'approxndcg'],
+                           choices=['mse', 'listnet', 'ranknet', 'listmle', 'approxndcg', 'bradley_terry', 'plackett_luce'],
                            help='Loss function to use (default: mse). Options: mse (fast, may compress scores), '
                                 'listnet (better ranking), ranknet (pairwise), listmle (listwise), '
-                                'approxndcg (directly optimizes NDCG)')
+                                'approxndcg (directly optimizes NDCG), bradley_terry (pairwise probability model), '
+                                'plackett_luce (listwise probability model)')
     args = parser.parse_args()
 
     print("="*60)
